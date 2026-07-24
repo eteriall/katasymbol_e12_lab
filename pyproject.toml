@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "katasymbol-e12-lab"
+version = "0.1.0"
+description = "Experimental BLE tools for KATASYMBOL/SUPVAN E12 label printers"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "KATASYMBOL E12 Lab contributors" }]
+keywords = ["bluetooth", "ble", "label-printer", "katasymbol", "supvan"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Printing",
+]
+dependencies = [
+    "bleak>=0.22",
+    "pillow>=10.0",
+    "qrcode[pil]>=8.2",
+]
+
+[project.scripts]
+katasymbol-e12 = "katasymbol_e12:main"
+katasymbol-e12-gui = "katasymbol_e12_gui:main"
+e12-reverse-lab = "e12_reverse_lab:main"
+
+[tool.setuptools]
+py-modules = ["katasymbol_e12", "katasymbol_e12_gui", "e12_reverse_lab"]

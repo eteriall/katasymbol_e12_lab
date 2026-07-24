@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Runtime/generated state
+e12_gui_state.json
+e12_lab_last.json
+*.log
+
+# Local packaging/test outputs
+build/
+dist/
+*.egg-info/
