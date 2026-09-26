@@ -20,7 +20,7 @@ classifiers = [
 ]
 dependencies = [
     "bleak>=0.22",
-    "pillow>=10.0",
+    "pillow>=10.1",
     "qrcode[pil]>=8.2",
 ]
 

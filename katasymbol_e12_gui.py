@@ -7,12 +7,11 @@ import threading
 import time
 import traceback
 import tkinter as tk
-import tkinter.font as tkfont
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from bleak import BleakScanner
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, ImageFont
 import qrcode
 
 from katasymbol_e12 import (
@@ -45,20 +44,17 @@ STATE_PATH = Path(
     os.environ.get("KATASYMBOL_E12_STATE", str(Path.home() / ".katasymbol-e12" / "gui_state.json"))
 )
 
-FONT_PATHS = {
-    "Arial": "/System/Library/Fonts/Supplemental/Arial.ttf",
-    "Arial Bold": "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-    "Helvetica": "/System/Library/Fonts/Helvetica.ttc",
-    "Courier": "/System/Library/Fonts/Courier.ttc",
-    "Courier New": "/System/Library/Fonts/Supplemental/Courier New.ttf",
-    "Menlo": "/System/Library/Fonts/Menlo.ttc",
-    "Times New Roman": "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
-}
 FONT_DIRS = [
     Path("/System/Library/Fonts"),
     Path("/System/Library/Fonts/Supplemental"),
     Path("/Library/Fonts"),
     Path.home() / "Library/Fonts",
+    Path("/usr/share/fonts"),
+    Path("/usr/local/share/fonts"),
+    Path.home() / ".local/share/fonts",
+    Path.home() / ".fonts",
+    Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts",
+    Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Microsoft/Windows/Fonts",
 ]
 
 
@@ -110,6 +106,7 @@ class E12Gui(tk.Tk):
         self.use_image_var = tk.BooleanVar(value=False)
         self.image_path_var = tk.StringVar()
         self.text_var = tk.StringVar(value="E12")
+        self.custom_qr_var = tk.BooleanVar(value=False)
         self.font_family_var = tk.StringVar(value=GUI_FONT_FAMILY)
         self.font_size_var = tk.IntVar(value=GUI_FONT_SIZE)
         self.preview_zoom_var = tk.DoubleVar(value=1.0)
@@ -121,6 +118,8 @@ class E12Gui(tk.Tk):
         self.preview_after_id = None
         self.save_after_id = None
         self.font_file_index = self._build_font_file_index()
+        if GUI_FONT_FAMILY not in self.font_file_index:
+            self.font_family_var.set(next(iter(self.font_file_index)))
 
         self._build_ui()
         self._load_state()
@@ -261,21 +260,26 @@ class E12Gui(tk.Tk):
         settings.columnconfigure(3, weight=1)
         row = 0
         if include_text:
-            ttk.Label(settings, text="Text").grid(row=row, column=0, sticky="w")
-            ttk.Entry(settings, textvariable=self.text_var).grid(row=row, column=1, columnspan=3, sticky="ew", padx=(8, 0))
+            ttk.Label(settings, text="Text / QR data").grid(row=row, column=0, sticky="w")
+            self.text_input = tk.Text(settings, height=4, width=28, wrap=tk.NONE, undo=True)
+            self.text_input.grid(row=row, column=1, columnspan=3, sticky="ew", padx=(8, 0))
+            self.text_input.insert("1.0", self.text_var.get())
+            self.text_input.edit_modified(False)
+            self.text_input.bind("<<Modified>>", self._text_edited)
+            self.text_var.trace_add("write", self._sync_text_input)
+            row += 1
+            ttk.Checkbutton(settings, text="Custom QR (exact text, no number)", variable=self.custom_qr_var, command=lambda: self.use_image_var.set(False)).grid(row=row, column=0, columnspan=4, sticky="w", pady=(8, 0))
             row += 1
 
-            font_families = sorted(set(tkfont.families()))
-            if GUI_FONT_FAMILY not in font_families:
-                font_families.insert(0, GUI_FONT_FAMILY)
+            font_families = sorted(self.font_file_index)
             ttk.Label(settings, text="Font").grid(row=row, column=0, sticky="w", pady=(8, 0))
             ttk.Combobox(settings, textvariable=self.font_family_var, values=font_families, state="readonly").grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
-            ttk.Label(settings, text="Size").grid(row=row, column=2, sticky="e", pady=(8, 0))
+            ttk.Label(settings, text="Size (px)").grid(row=row, column=2, sticky="e", pady=(8, 0))
             ttk.Spinbox(settings, from_=6, to=120, textvariable=self.font_size_var, width=8).grid(row=row, column=3, sticky="w", padx=(8, 0), pady=(8, 0))
             row += 1
 
         if include_image:
-            ttk.Checkbutton(settings, text="Use image", variable=self.use_image_var).grid(row=row, column=0, sticky="w", pady=(8, 0))
+            ttk.Checkbutton(settings, text="Use image", variable=self.use_image_var, command=lambda: self.custom_qr_var.set(False)).grid(row=row, column=0, sticky="w", pady=(8, 0))
             ttk.Entry(settings, textvariable=self.image_path_var).grid(row=row, column=1, columnspan=2, sticky="ew", padx=(8, 6), pady=(8, 0))
             ttk.Button(settings, text="Browse", command=self.browse_image).grid(row=row, column=3, sticky="ew", pady=(8, 0))
             row += 1
@@ -341,6 +345,7 @@ class E12Gui(tk.Tk):
                 "use_image": bool(self.use_image_var.get()),
                 "image_path": self.image_path_var.get(),
                 "text": self.text_var.get(),
+                "custom_qr": bool(self.custom_qr_var.get()),
                 "font_family": self.font_family_var.get(),
                 "font_size": int(self.font_size_var.get()),
                 "preview_zoom": float(self.preview_zoom_var.get()),
@@ -397,7 +402,10 @@ class E12Gui(tk.Tk):
         self.use_image_var.set(bool(settings.get("use_image", False)))
         self.image_path_var.set(settings.get("image_path", ""))
         self.text_var.set(settings.get("text", "E12"))
+        self.custom_qr_var.set(bool(settings.get("custom_qr", False)))
         self.font_family_var.set(settings.get("font_family", GUI_FONT_FAMILY))
+        if self.font_family_var.get() not in self.font_file_index:
+            self.font_family_var.set(next(iter(self.font_file_index)))
         self.font_size_var.set(int(settings.get("font_size", GUI_FONT_SIZE)))
         self.preview_zoom_var.set(float(settings.get("preview_zoom", 1.0)))
         self.batch_prefix_var.set(settings.get("batch_prefix", "COB-"))
@@ -427,6 +435,7 @@ class E12Gui(tk.Tk):
             self.use_image_var,
             self.image_path_var,
             self.text_var,
+            self.custom_qr_var,
             self.font_family_var,
             self.font_size_var,
             self.preview_zoom_var,
@@ -440,6 +449,18 @@ class E12Gui(tk.Tk):
     def _on_setting_changed(self, *_args):
         self.schedule_save_state()
         self.schedule_preview_update()
+
+    def _text_edited(self, _event=None):
+        if self.text_input.edit_modified():
+            self.text_var.set(self.text_input.get("1.0", "end-1c"))
+            self.text_input.edit_modified(False)
+
+    def _sync_text_input(self, *_args):
+        value = self.text_var.get()
+        if self.text_input.get("1.0", "end-1c") != value:
+            self.text_input.delete("1.0", tk.END)
+            self.text_input.insert("1.0", value)
+            self.text_input.edit_modified(False)
 
     def schedule_save_state(self):
         if self.save_after_id:
@@ -549,30 +570,18 @@ class E12Gui(tk.Tk):
         text = self.text_var.get()
         if not text.strip():
             raise ValueError("Enter label text.")
-        return render_text(text, width, length, self._selected_font_path(), int(self.font_size_var.get()))
+        return render_text(text, width, length, self._selected_font_path(), int(self.font_size_var.get()), self._selected_font_index())
 
     def _selected_font_path(self):
-        family = self.font_family_var.get()
-        if family in FONT_PATHS and Path(FONT_PATHS[family]).exists():
-            return FONT_PATHS[family]
-        key = self._font_key(family)
-        if key in self.font_file_index:
-            return self.font_file_index[key]
-        for postscript_name in self._font_postscript_names(family):
-            ps_key = self._font_key(postscript_name)
-            if ps_key in self.font_file_index:
-                return self.font_file_index[ps_key]
-            compact = ps_key.replace("regular", "").replace("medium", "").replace("bold", "")
-            if compact in self.font_file_index:
-                return self.font_file_index[compact]
-        return None
+        return self.font_file_index[self.font_family_var.get()][0]
 
-    def _font_key(self, name):
-        return "".join(ch.lower() for ch in name if ch.isalnum())
+    def _selected_font_index(self):
+        return self.font_file_index[self.font_family_var.get()][1]
 
     def _build_font_file_index(self):
         index = {}
         suffixes = {".ttf", ".ttc", ".otf"}
+        seen = set()
         for directory in FONT_DIRS:
             if not directory.exists():
                 continue
@@ -581,28 +590,27 @@ class E12Gui(tk.Tk):
                     path = Path(root) / filename
                     if path.suffix.lower() not in suffixes:
                         continue
-                    stem_key = self._font_key(path.stem)
-                    index.setdefault(stem_key, str(path))
-                    compact = stem_key.replace("regular", "").replace("medium", "").replace("bold", "")
-                    if compact:
-                        index.setdefault(compact, str(path))
-        return index
-
-    def _font_postscript_names(self, family):
-        try:
-            import AppKit
-
-            members = AppKit.NSFontManager.sharedFontManager().availableMembersOfFontFamily_(family) or []
-            names = []
-            for member in members:
-                if member:
-                    names.append(str(member[0]))
-            return names
-        except Exception:
-            return []
+                    if path in seen:
+                        continue
+                    seen.add(path)
+                    face = 0
+                    while True:
+                        try:
+                            font = ImageFont.truetype(str(path), 16, index=face)
+                        except OSError:
+                            break
+                        family, style = font.getname()
+                        name = family if style.lower() in ("regular", "normal", "roman", "book") else f"{family} {style}"
+                        index.setdefault(name, (str(path), face))
+                        if path.suffix.lower() != ".ttc":
+                            break
+                        face += 1
+        return dict(sorted(index.items())) or {"Default": (None, 0)}
 
     def _rotated_label_image(self):
         rotation = int(self.rotation_var.get()) % 360
+        if self.custom_qr_var.get():
+            return self._custom_qr_image(rotation)
         if not self.use_image_var.get():
             return self._rotated_text_image(rotation)
 
@@ -636,9 +644,9 @@ class E12Gui(tk.Tk):
             raise ValueError("Enter label text.")
 
         if rotation in (90, 270):
-            source = render_text(text, length, width, self._selected_font_path(), int(self.font_size_var.get()))
+            source = render_text(text, length, width, self._selected_font_path(), int(self.font_size_var.get()), self._selected_font_index())
         else:
-            source = render_text(text, width, length, self._selected_font_path(), int(self.font_size_var.get()))
+            source = render_text(text, width, length, self._selected_font_path(), int(self.font_size_var.get()), self._selected_font_index())
 
         if rotation == 0:
             return source
@@ -649,8 +657,8 @@ class E12Gui(tk.Tk):
             return
         try:
             image = self._rotated_label_image()
-        except Exception:
-            self._draw_preview_error(self.preview_canvas)
+        except Exception as exc:
+            self._draw_preview_error(self.preview_canvas, str(exc))
             return
         self._draw_preview_image(self.preview_canvas, image)
 
@@ -664,11 +672,30 @@ class E12Gui(tk.Tk):
             return
         self._draw_preview_image(self.batch_preview_canvas, image)
 
-    def _draw_preview_error(self, canvas):
+    def _draw_preview_error(self, canvas, message="Preview unavailable"):
         cw = max(1, canvas.winfo_width())
         ch = max(1, canvas.winfo_height())
         canvas.delete("all")
-        canvas.create_text(cw // 2, ch // 2, text="Preview unavailable", fill="#666")
+        canvas.create_text(cw // 2, ch // 2, text=message, fill="#666", width=max(1, cw - 20))
+
+    def _custom_qr_image(self, rotation):
+        value = self.text_var.get()
+        if not value.strip():
+            raise ValueError("Enter QR data.")
+        width = int(self.width_var.get()) * 8
+        height = int(self.length_var.get()) * 8
+        qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, border=4, box_size=1)
+        qr.add_data(value)
+        qr.make(fit=True)
+        modules = qr.make_image(fill_color="black", back_color="white").convert("L")
+        scale = min(width, height) // modules.width
+        if scale < 1:
+            raise ValueError("QR data is too long for this label. Shorten it or increase strip width.")
+        code = modules.resize((modules.width * scale, modules.height * scale), Image.Resampling.NEAREST)
+        code = code.rotate(-rotation, expand=True, fillcolor=255)
+        canvas = Image.new("L", (width, height), 255)
+        canvas.paste(code, ((width - code.width) // 2, (height - code.height) // 2))
+        return canvas
 
     def _draw_preview_image(self, canvas, image):
         canvas.delete("all")
@@ -743,9 +770,9 @@ class E12Gui(tk.Tk):
             draw = ImageDraw.Draw(canvas)
             font_path = self._selected_font_path()
             try:
-                font = ImageFont.truetype(font_path, text_h) if font_path else ImageFont.load_default()
+                font = ImageFont.truetype(font_path, text_h, index=self._selected_font_index()) if font_path else ImageFont.load_default(size=text_h)
             except OSError:
-                font = ImageFont.load_default()
+                font = ImageFont.load_default(size=text_h)
             bbox = draw.textbbox((0, 0), value, font=font)
             tx = (width_px - (bbox[2] - bbox[0])) // 2
             ty = y + qr_img.height + 2
@@ -760,6 +787,7 @@ class E12Gui(tk.Tk):
         )
         if path:
             self.image_path_var.set(path)
+            self.custom_qr_var.set(False)
             self.use_image_var.set(True)
             self._save_state()
 
@@ -853,12 +881,17 @@ class E12Gui(tk.Tk):
 
     def print_test(self):
         self.text_var.set("E12")
+        self.custom_qr_var.set(False)
         self.use_image_var.set(False)
         self.print_current()
 
     def print_current(self):
-        address = self._current_address()
-        image = self._current_label_image()
+        try:
+            address = self._current_address()
+            image = self._current_label_image()
+        except Exception as exc:
+            messagebox.showerror("Print", str(exc))
+            return
         density = int(self.density_var.get())
         printhead_dots = int(self.printhead_dots_var.get())
         final_ack = bool(self.final_ack_var.get())

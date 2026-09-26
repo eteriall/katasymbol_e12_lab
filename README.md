@@ -97,6 +97,26 @@ Recommended first run:
 6. Print Test before printing custom labels.
 7. Use Batch QR when you want one incrementing QR label per click.
 
+Manual Print accepts multiple lines (Enter inserts a line break). Font choices
+list fonts that Pillow can actually render, including collection faces; size is
+in printer pixels. Text keeps the selected size, so use rotation, a smaller font,
+or a longer label if it does not fit. Preview and Print Current use the same raster.
+
+For a standalone QR code, enter the exact payload in Text / QR data and enable
+**Custom QR (exact text, no number)**. For example,
+`WIFI:T:WPA;S:Example Network;P:example-password;;` creates a Wi-Fi QR code.
+Use Dry Run or Print Current as usual. No prefix, counter, or caption is added,
+and the Batch QR counter is unchanged. Font settings apply to text, not QR codes.
+QR modules use whole printer pixels and a four-module quiet zone. Payloads that
+cannot fit are rejected; shorter data allows larger, more readable modules on
+narrow tape. Real scanning reliability still depends on print quality.
+
+Run the local regression suite (requires a graphical desktop for Tk):
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 The GUI stores remembered devices, settings, batch counter, and log outside the
 repository:
 

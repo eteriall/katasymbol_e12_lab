@@ -367,20 +367,25 @@ class E12Ble:
         raise TimeoutError("print completion timed out")
 
 
-def render_text(text: str, label_width_mm: int, length_mm: int, font_path: str | None = None, font_size: int | None = None) -> Image.Image:
+def render_text(text: str, label_width_mm: int, length_mm: int, font_path: str | None = None, font_size: int | None = None, font_index: int = 0) -> Image.Image:
     width = label_width_mm * DOTS_PER_MM
     height = length_mm * DOTS_PER_MM
     image = Image.new("L", (width, height), 255)
     draw = ImageDraw.Draw(image)
-    font_size = font_size or max(12, min(width, height) // 3)
+    font_size = font_size if font_size is not None else max(12, min(width, height) // 3)
+    if font_size <= 0:
+        raise ValueError("Font size must be positive.")
     font = None
     font_paths = [
         "/System/Library/Fonts/Supplemental/Arial.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
         "Arial.ttf",
+        "DejaVuSans.ttf",
     ]
     if font_path:
-        font_paths.insert(0, font_path)
+        # An explicit selection must never silently become another font.
+        font = ImageFont.truetype(font_path, font_size, index=font_index)
+        font_paths = []
     for candidate in font_paths:
         try:
             font = ImageFont.truetype(candidate, font_size)
@@ -388,10 +393,10 @@ def render_text(text: str, label_width_mm: int, length_mm: int, font_path: str |
         except OSError:
             continue
     if font is None:
-        font = ImageFont.load_default()
-    bbox = draw.multiline_textbbox((0, 0), text, font=font, spacing=4)
+        font = ImageFont.load_default(size=font_size)
+    bbox = draw.multiline_textbbox((0, 0), text, font=font, align="center", spacing=4)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    draw.multiline_text(((width - tw) // 2, (height - th) // 2), text, fill=0, font=font, align="center", spacing=4)
+    draw.multiline_text(((width - tw) // 2 - bbox[0], (height - th) // 2 - bbox[1]), text, fill=0, font=font, align="center", spacing=4)
     return image
 
 
