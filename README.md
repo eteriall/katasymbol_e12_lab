@@ -1,5 +1,8 @@
 # KATASYMBOL E12 Lab
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-555)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-555)](pyproject.toml)
+
 <img src="docs/demo.gif" alt="KATASYMBOL E12 demo" width="100%">
 
 Open-source Python tools for reverse engineering and printing to
