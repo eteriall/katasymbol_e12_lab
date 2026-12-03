@@ -14,6 +14,8 @@ This is not an official KATASYMBOL or SUPVAN SDK. It is a community
 reverse-engineering project built from public protocol notes plus hands-on
 testing against real hardware.
 
+<img src="docs/protocol-figure.png" alt="Print pipeline and BLE message sequence between the Python client and E12 printer" width="100%">
+
 ## What Works
 
 - Scan for nearby BLE devices and identify likely printer candidates.
