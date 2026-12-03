@@ -1,5 +1,7 @@
 # KATASYMBOL E12 Lab
 
+<img src="docs/demo.gif" alt="KATASYMBOL E12 demo" width="100%">
+
 Open-source Python tools for reverse engineering and printing to
 KATASYMBOL/SUPVAN E12-style Bluetooth label makers.
 
