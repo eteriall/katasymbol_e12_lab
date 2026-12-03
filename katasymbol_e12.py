@@ -306,6 +306,7 @@ class E12Ble:
         poll_completion: bool = True,
         ignore_ribbon_end: bool = False,
         progress=None,
+        remaining_transfers: tuple[tuple[bytes, int], ...] = (),
     ):
         def report(message: str):
             if progress:
@@ -335,20 +336,26 @@ class E12Ble:
             report("wait buffer ready")
             await self.wait_buffer_ready()
 
-        frames = build_data_frames(compressed)
-        report(f"NEXT_ZIPPEDBULK frames={len(frames)}")
-        await self.command(CMD_NEXT_ZIPPEDBULK, 512, len(frames), require=True)
-        if buf_full_before_data:
-            report("BUF_FULL before data")
-            await asyncio.sleep(0.02)
-            await self.command(CMD_BUF_FULL, len(compressed), speed, require=True)
-        for i, frame in enumerate(frames):
-            report(f"send data frame {i + 1}/{len(frames)}")
-            await self.send_data_frame(frame, read_response=(i != len(frames) - 1 or final_data_ack))
-        if not buf_full_before_data:
-            report("BUF_FULL after data")
-            await asyncio.sleep(0.02)
-            await self.command(CMD_BUF_FULL, len(compressed), speed, require=True)
+        transfers = ((compressed, speed), *remaining_transfers)
+        for transfer_index, (block, block_speed) in enumerate(transfers):
+            if transfer_index:
+                await self.wait_buffer_ready()
+            if remaining_transfers:
+                report(f"send print buffer {transfer_index + 1}/{len(transfers)}")
+            frames = build_data_frames(block)
+            report(f"NEXT_ZIPPEDBULK frames={len(frames)}")
+            await self.command(CMD_NEXT_ZIPPEDBULK, 512, len(frames), require=True)
+            if buf_full_before_data:
+                report("BUF_FULL before data")
+                await asyncio.sleep(0.02)
+                await self.command(CMD_BUF_FULL, len(block), block_speed, require=True)
+            for i, frame in enumerate(frames):
+                report(f"send data frame {i + 1}/{len(frames)}")
+                await self.send_data_frame(frame, read_response=(i != len(frames) - 1 or final_data_ack))
+            if not buf_full_before_data:
+                report("BUF_FULL after data")
+                await asyncio.sleep(0.02)
+                await self.command(CMD_BUF_FULL, len(block), block_speed, require=True)
 
         if stop_after_transfer:
             report(f"STOP_PRINT after transfer delay={stop_after_transfer_delay}")
@@ -441,24 +448,34 @@ def raster_to_column_major(input_bytes: bytes, width: int, height: int) -> tuple
     return bytes(output), height, out_bpl
 
 
+def printable_x_bounds(label_width_dots: int, printhead_width_dots: int) -> tuple[int, int]:
+    printable_width = min(label_width_dots, printhead_width_dots)
+    left = (label_width_dots - printable_width) // 2
+    return left, left + printable_width
+
+
 def center_in_printhead(data: bytes, cols: int, input_width_dots: int, canvas_width_dots: int = PRINTHEAD_WIDTH_DOTS) -> tuple[bytes, int]:
     canvas_bpl = math.ceil(canvas_width_dots / 8)
     input_bpl = math.ceil(input_width_dots / 8)
     x_offset = max(0, (canvas_width_dots - input_width_dots) // 2)
+    left, right = printable_x_bounds(input_width_dots, canvas_width_dots)
+    # The incoming raster is mirrored, so its crop starts at the right margin.
+    input_offset = input_width_dots - right
     output = bytearray(cols * canvas_bpl)
     for col in range(cols):
-        for dot in range(min(input_width_dots, canvas_width_dots)):
-            in_byte = col * input_bpl + dot // 8
+        for dot in range(right - left):
+            in_dot = input_offset + dot
+            in_byte = col * input_bpl + in_dot // 8
             if in_byte >= len(data):
                 continue
-            if (data[in_byte] >> (dot % 8)) & 1:
+            if (data[in_byte] >> (in_dot % 8)) & 1:
                 out_dot = x_offset + dot
                 if out_dot < canvas_width_dots:
                     output[col * canvas_bpl + out_dot // 8] |= 1 << (out_dot % 8)
     return bytes(output), canvas_bpl
 
 
-def build_print_buffer(image_data: bytes, per_line_byte: int, cols_in_buf: int, first: bool, last: bool, density: int) -> bytes:
+def build_print_buffer(image_data: bytes, per_line_byte: int, cols_in_buf: int, first: bool, last: bool, density: int, *, outer_margins_only: bool = False) -> bytes:
     buf = bytearray(PRINT_BUF_SIZE)
     page_bits0 = (0x02 if first else 0) | (0x04 if last else 0) | (0x08 if last else 0)
     page_bits1 = ((density & 0x0F) << 2) | (1 << 6)
@@ -466,8 +483,10 @@ def build_print_buffer(image_data: bytes, per_line_byte: int, cols_in_buf: int, 
     buf[3] = page_bits1
     buf[4:6] = cols_in_buf.to_bytes(2, "little")
     buf[6] = per_line_byte
-    buf[8:10] = DEFAULT_MARGIN_DOTS.to_bytes(2, "little")
-    buf[10:12] = DEFAULT_MARGIN_DOTS.to_bytes(2, "little")
+    if first or not outer_margins_only:
+        buf[8:10] = DEFAULT_MARGIN_DOTS.to_bytes(2, "little")
+    if last or not outer_margins_only:
+        buf[10:12] = DEFAULT_MARGIN_DOTS.to_bytes(2, "little")
     buf[12] = min(density, 15)
     buf[PRINT_BUF_HEADER : PRINT_BUF_HEADER + len(image_data)] = image_data[: PRINT_BUF_SIZE - PRINT_BUF_HEADER]
     data_end = cols_in_buf * per_line_byte + PRINT_BUF_HEADER
@@ -480,7 +499,7 @@ def build_print_buffer(image_data: bytes, per_line_byte: int, cols_in_buf: int, 
     return bytes(buf)
 
 
-def split_into_buffers(image_data: bytes, per_line_byte: int, total_cols: int, density: int) -> list[bytes]:
+def split_into_buffers(image_data: bytes, per_line_byte: int, total_cols: int, density: int, *, separate_transfers: bool = False) -> list[bytes]:
     max_cols = MAX_BUF_DATA // per_line_byte
     image_cols = total_cols - DEFAULT_MARGIN_DOTS - DEFAULT_MARGIN_DOTS
     buffers = []
@@ -488,10 +507,20 @@ def split_into_buffers(image_data: bytes, per_line_byte: int, total_cols: int, d
     while current_col < image_cols:
         cols = min(max_cols, image_cols - current_col)
         first = current_col == 0
-        last = current_col + cols >= image_cols
         start = (DEFAULT_MARGIN_DOTS + current_col) * per_line_byte
+        if separate_transfers and current_col + cols < image_cols:
+            # Keep the seam off printed strokes when a nearby blank row exists.
+            for candidate in range(cols, cols // 2, -1):
+                boundary = start + candidate * per_line_byte
+                if not any(image_data[boundary - per_line_byte:boundary + per_line_byte]):
+                    cols = candidate
+                    break
+        last = current_col + cols >= image_cols
         end = start + cols * per_line_byte
-        buffers.append(build_print_buffer(image_data[start:end], per_line_byte, cols, first, last, density))
+        buffers.append(build_print_buffer(
+            image_data[start:end], per_line_byte, cols, first, last, density,
+            outer_margins_only=separate_transfers,
+        ))
         current_col += cols
     return buffers
 
@@ -547,13 +576,26 @@ def build_data_frames(compressed: bytes) -> list[bytes]:
     return frames
 
 
-def prepare_print(image: Image.Image, density: int, printhead_width_dots: int = PRINTHEAD_WIDTH_DOTS) -> tuple[bytes, int]:
+def prepare_print_buffers(image: Image.Image, density: int, printhead_width_dots: int, *, separate_transfers: bool = False) -> list[bytes]:
     raster, width, height = image_to_row_major_1bpp(image)
     col_data, cols, _input_bpl = raster_to_column_major(raster, width, height)
     canvas, canvas_bpl = center_in_printhead(col_data, cols, width, printhead_width_dots)
-    buffers = split_into_buffers(canvas, canvas_bpl, cols, density)
-    compressed, avg = compress_buffers(buffers)
+    return split_into_buffers(canvas, canvas_bpl, cols, density, separate_transfers=separate_transfers)
+
+
+def prepare_print(image: Image.Image, density: int, printhead_width_dots: int = PRINTHEAD_WIDTH_DOTS) -> tuple[bytes, int]:
+    compressed, avg = compress_buffers(prepare_print_buffers(image, density, printhead_width_dots))
     return compressed, calc_speed(avg)
+
+
+def prepare_print_transfers(image: Image.Image, density: int, printhead_width_dots: int = PRINTHEAD_WIDTH_DOTS) -> tuple[tuple[bytes, int], ...]:
+    transfers = []
+    for buffer in prepare_print_buffers(image, density, printhead_width_dots, separate_transfers=True):
+        compressed, avg = compress_buffers([buffer])
+        transfers.append((compressed, calc_speed(avg)))
+    if not transfers:
+        raise ValueError("Label is too short to print with the required margins.")
+    return tuple(transfers)
 
 
 async def scan(_args):
@@ -585,13 +627,13 @@ async def probe(args):
 
 async def print_text(args):
     image = render_text(args.text, args.label_width_mm, args.length_mm)
-    compressed, speed = prepare_print(image, args.density)
-    print(f"prepared {len(compressed)} compressed bytes, speed={speed}")
+    transfers = prepare_print_transfers(image, args.density)
+    print(f"prepared {len(transfers)} print buffer(s)")
     async with E12Ble(args.address) as printer:
         try:
             await printer.print_compressed(
-                compressed,
-                speed,
+                *transfers[0],
+                remaining_transfers=transfers[1:],
                 final_data_ack=args.final_data_ack,
                 buf_full_before_data=args.buf_full_before_data,
                 wait_after_start=not args.no_wait_after_start,
@@ -609,13 +651,13 @@ async def print_text(args):
 
 async def print_image(args):
     image = render_image(args.image, args.label_width_mm, args.length_mm)
-    compressed, speed = prepare_print(image, args.density)
-    print(f"prepared {len(compressed)} compressed bytes, speed={speed}")
+    transfers = prepare_print_transfers(image, args.density)
+    print(f"prepared {len(transfers)} print buffer(s)")
     async with E12Ble(args.address) as printer:
         try:
             await printer.print_compressed(
-                compressed,
-                speed,
+                *transfers[0],
+                remaining_transfers=transfers[1:],
                 final_data_ack=args.final_data_ack,
                 buf_full_before_data=args.buf_full_before_data,
                 wait_after_start=not args.no_wait_after_start,
@@ -636,13 +678,14 @@ async def dry_run(args):
         image = render_image(args.image, args.label_width_mm, args.length_mm)
     else:
         image = render_text(args.text, args.label_width_mm, args.length_mm)
-    compressed, speed = prepare_print(image, args.density)
-    frames = build_data_frames(compressed)
+    transfers = prepare_print_transfers(image, args.density)
+    compressed, _ = transfers[0]
+    frames = [frame for block, _ in transfers for frame in build_data_frames(block)]
     print(
         {
             "image_px": image.size,
-            "compressed_bytes": len(compressed),
-            "speed": speed,
+            "compressed_bytes": sum(len(block) for block, _ in transfers),
+            "buffer_speeds": [speed for _, speed in transfers],
             "data_frames": len(frames),
             "lzma_header": compressed[:13].hex(" "),
             "first_frame_prefix": frames[0][:16].hex(" ") if frames else "",

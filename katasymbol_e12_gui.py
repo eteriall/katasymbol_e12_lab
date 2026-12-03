@@ -21,7 +21,8 @@ from katasymbol_e12 import (
     SERVICE_PATTERNS,
     build_data_frames,
     material_summary,
-    prepare_print,
+    prepare_print_transfers,
+    printable_x_bounds,
     render_image,
     render_text,
 )
@@ -268,7 +269,7 @@ class E12Gui(tk.Tk):
             self.text_input.bind("<<Modified>>", self._text_edited)
             self.text_var.trace_add("write", self._sync_text_input)
             row += 1
-            ttk.Checkbutton(settings, text="Custom QR (exact text, no number)", variable=self.custom_qr_var, command=lambda: self.use_image_var.set(False)).grid(row=row, column=0, columnspan=4, sticky="w", pady=(8, 0))
+            ttk.Checkbutton(settings, text="Custom QR", variable=self.custom_qr_var, command=lambda: self.use_image_var.set(False)).grid(row=row, column=0, columnspan=4, sticky="w", pady=(8, 0))
             row += 1
 
             font_families = sorted(self.font_file_index)
@@ -707,7 +708,13 @@ class E12Gui(tk.Tk):
         available_h = max(1, ch - 2 * pad)
         scale = min(available_w / image.width, available_h / image.height) * float(self.preview_zoom_var.get())
         preview_size = (max(1, int(image.width * scale)), max(1, int(image.height * scale)))
-        preview = image.resize(preview_size, Image.Resampling.NEAREST).convert("RGB")
+        left, right = printable_x_bounds(image.width, int(self.printhead_dots_var.get()))
+        clipped = right - left < image.width
+        preview = image.convert("RGB")
+        if clipped:
+            preview.paste("#ddd", (0, 0, left, image.height))
+            preview.paste("#ddd", (right, 0, image.width, image.height))
+        preview = preview.resize(preview_size, Image.Resampling.NEAREST)
         photo = ImageTk.PhotoImage(preview)
         if canvas is getattr(self, "batch_preview_canvas", None):
             self.batch_preview_photo = photo
@@ -717,10 +724,13 @@ class E12Gui(tk.Tk):
         y = (ch - preview_size[1]) // 2
         canvas.create_rectangle(x - 1, y - 1, x + preview_size[0] + 1, y + preview_size[1] + 1, outline="#222")
         canvas.create_image(x, y, image=photo, anchor="nw")
+        geometry = f"{image.width} x {image.height} px ({int(self.width_var.get())}mm strip width, {int(self.length_var.get())}mm strip length)"
+        if clipped:
+            geometry += f"\nPrintable width: {right - left} dots"
         canvas.create_text(
             8,
             8,
-            text=f"{image.width} x {image.height} px ({int(self.width_var.get())}mm strip width, {int(self.length_var.get())}mm strip length)",
+            text=geometry,
             anchor="nw",
             fill="#555",
         )
@@ -855,8 +865,9 @@ class E12Gui(tk.Tk):
     def dry_run(self):
         try:
             image = self._current_label_image()
-            compressed, speed = prepare_print(image, int(self.density_var.get()), int(self.printhead_dots_var.get()))
-            frames = build_data_frames(compressed)
+            transfers = prepare_print_transfers(image, int(self.density_var.get()), int(self.printhead_dots_var.get()))
+            compressed, _ = transfers[0]
+            frames = [frame for block, _ in transfers for frame in build_data_frames(block)]
         except Exception as exc:
             messagebox.showerror("Dry Run", str(exc))
             return
@@ -870,8 +881,8 @@ class E12Gui(tk.Tk):
                     "rotation": int(self.rotation_var.get()),
                     "font_family": self.font_family_var.get(),
                     "font_size": int(self.font_size_var.get()),
-                    "compressed_bytes": len(compressed),
-                    "speed": speed,
+                    "compressed_bytes": sum(len(block) for block, _ in transfers),
+                    "buffer_speeds": [speed for _, speed in transfers],
                     "data_frames": len(frames),
                     "lzma_header": compressed[:13].hex(" "),
                     "first_frame_prefix": frames[0][:16].hex(" ") if frames else "",
@@ -902,9 +913,9 @@ class E12Gui(tk.Tk):
         poll_completion = bool(self.poll_completion_var.get())
         ignore_ribbon_end = bool(self.ignore_ribbon_end_var.get())
         rotation = int(self.rotation_var.get())
-        compressed, speed = prepare_print(image, density, printhead_dots)
+        transfers = prepare_print_transfers(image, density, printhead_dots)
         self.log(
-            f"prepared {len(compressed)} compressed bytes, speed={speed}, "
+            f"prepared {len(transfers)} print buffer(s), "
             f"label={int(self.width_var.get())}x{int(self.length_var.get())}mm, "
             f"density={density}, printhead_dots={printhead_dots}, rotation={rotation}, "
             f"font={self.font_family_var.get()}:{int(self.font_size_var.get())}, "
@@ -922,8 +933,8 @@ class E12Gui(tk.Tk):
                         self.result_queue.put(("log", None, "Print", message, None, None))
 
                     await printer.print_compressed(
-                        compressed,
-                        speed,
+                        *transfers[0],
+                        remaining_transfers=transfers[1:],
                         final_data_ack=final_ack,
                         buf_full_before_data=buf_full_before,
                         wait_after_start=wait_after_start,
@@ -933,7 +944,7 @@ class E12Gui(tk.Tk):
                         ignore_ribbon_end=ignore_ribbon_end,
                         progress=progress,
                     )
-                    self.result_queue.put(("log", None, "Print", "printer reported completion", None, None))
+                    self.result_queue.put(("log", None, "Print", "printer reported completion" if poll_completion else "print data sent", None, None))
                 except Exception:
                     self.result_queue.put(("log", None, "Print", "print failed; attempting STOP_PRINT", None, None))
                     try:
@@ -957,9 +968,9 @@ class E12Gui(tk.Tk):
         stop_delay = float(self.stop_delay_var.get())
         poll_completion = bool(self.poll_completion_var.get())
         ignore_ribbon_end = bool(self.ignore_ribbon_end_var.get())
-        compressed, speed = prepare_print(image, density, printhead_dots)
+        transfers = prepare_print_transfers(image, density, printhead_dots)
         self.log(
-            f"prepared QR {value}: {len(compressed)} compressed bytes, speed={speed}, "
+            f"prepared QR {value}: {len(transfers)} print buffer(s), "
             f"label={int(self.width_var.get())}x{int(self.length_var.get())}mm, "
             f"density={density}, printhead_dots={printhead_dots}, rotation={int(self.rotation_var.get())}"
         )
@@ -973,8 +984,8 @@ class E12Gui(tk.Tk):
                         self.result_queue.put(("log", None, "Batch QR", message, None, None))
 
                     await printer.print_compressed(
-                        compressed,
-                        speed,
+                        *transfers[0],
+                        remaining_transfers=transfers[1:],
                         final_data_ack=final_ack,
                         buf_full_before_data=buf_full_before,
                         wait_after_start=wait_after_start,
